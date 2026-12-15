@@ -552,6 +552,7 @@ export const DownloaderView: React.FC<Props> = ({
                               duration={media.duration}
                               thumbnail={media.thumbnail}
                               previewUrl={media.preview_url}
+                              previewIsHls={media.preview_is_hls}
                               youtubeId={media.youtube_id}
                               sourceUrl={media.url}
                               customFilename={customFilename}

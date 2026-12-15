@@ -108,6 +108,8 @@ def verify_media_file(
         "has_audio": has_audio,
         "vcodec": video_stream.get("codec_name") if video_stream else None,
         "pix_fmt": video_stream.get("pix_fmt") if video_stream else None,
+        "width": video_stream.get("width") if video_stream else None,
+        "height": video_stream.get("height") if video_stream else None,
     }
 
 
@@ -115,7 +117,7 @@ def _build_ffmpeg_input_args(
     source_url: str,
     headers: dict[str, str] | None,
     start_s: float,
-    duration_s: float,
+    duration_s: float | None,
 ) -> list[str]:
     args: list[str] = []
     is_http = source_url.startswith("http://") or source_url.startswith("https://")
@@ -126,7 +128,11 @@ def _build_ffmpeg_input_args(
             args.extend(["-headers", hdr_blob])
         if settings.PROXY_URL and settings.PROXY_URL.startswith(("http://", "https://")):
             args.extend(["-http_proxy", settings.PROXY_URL])
-    args.extend(["-ss", f"{start_s:.3f}", "-t", f"{duration_s:.3f}", "-i", source_url])
+    if start_s > 0.0:
+        args.extend(["-ss", f"{start_s:.3f}"])
+    if duration_s is not None and duration_s > 0.0:
+        args.extend(["-t", f"{duration_s:.3f}"])
+    args.extend(["-i", source_url])
     return args
 
 
@@ -140,9 +146,10 @@ def ffmpeg_cut_segment(
     seg_total: int,
     progress_cb: Callable[[float, str], None],
     cancel_check: Callable[[], bool],
+    full_file: bool = False,
 ) -> None:
     """
-    Enterprise Single-Pass FFmpeg cutter:
+    Enterprise Single-Pass FFmpeg cutter & H.264 normalizer:
     - Fast input seeking (-ss before -i) so only the requested segment is fetched
     - Auto GPU acceleration (NVENC / QSV / AMF / VideoToolbox) with instant CPU (libx264) fallback
     - Broadcast / NLE-safe encoding: H.264 yuv420p CFR + AAC 48kHz +faststart
@@ -150,14 +157,21 @@ def ffmpeg_cut_segment(
     - Non-blocking stderr drain + stall watchdog + immediate cancellation
     """
     duration_s = max(0.1, end_s - start_s)
-    tag = f"{format_timestamp_tag(start_s)}-{format_timestamp_tag(end_s)}"
+    tag = "H.264 Compatibility" if full_file else f"{format_timestamp_tag(start_s)}-{format_timestamp_tag(end_s)}"
     base_pct = (seg_idx / max(1, seg_total)) * 95.0
     span = 95.0 / max(1, seg_total)
 
     def _run_cut_pass(hw_encoder: str | None) -> None:
         cmd: list[str] = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"]
         for src_url, hdrs in inputs:
-            cmd.extend(_build_ffmpeg_input_args(src_url, hdrs, start_s, duration_s))
+            cmd.extend(
+                _build_ffmpeg_input_args(
+                    src_url,
+                    hdrs,
+                    0.0 if full_file else start_s,
+                    None if full_file else duration_s,
+                )
+            )
 
         if len(inputs) >= 2:
             cmd.extend(["-map", "0:v:0", "-map", "1:a:0?"])
@@ -270,6 +284,40 @@ def ffmpeg_cut_segment(
             )
 
     _run_cut_pass(None)
+
+
+def ffmpeg_normalize_h264_in_place(
+    file_path: Path,
+    duration_s: float,
+    progress_cb: Callable[[float, str], None],
+    cancel_check: Callable[[], bool],
+) -> dict[str, Any]:
+    """Transcode non-universal codecs (e.g., HEVC/AV1 on TikTok) into H.264 yuv420p CFR for universal playback."""
+    tmp_path = file_path.with_name(f"_h264_{file_path.stem}.mp4")
+    try:
+        ffmpeg_cut_segment(
+            inputs=[(str(file_path), {})],
+            start_s=0.0,
+            end_s=max(0.5, float(duration_s or 1.0)),
+            out_path=tmp_path,
+            is_mp3=False,
+            seg_idx=0,
+            seg_total=1,
+            progress_cb=lambda p, m: progress_cb(
+                max(75.0, min(97.0, 75.0 + (p / 100.0) * 22.0)),
+                m.replace("Cutting & encoding clip 1/1", "Converting to universal H.264"),
+            ),
+            cancel_check=cancel_check,
+            full_file=True,
+        )
+        qa = verify_media_file(tmp_path, expect_audio_only=False)
+        target_mp4 = file_path.with_suffix(".mp4")
+        tmp_path.replace(target_mp4)
+        if target_mp4 != file_path and file_path.exists():
+            file_path.unlink(missing_ok=True)
+        return qa
+    finally:
+        tmp_path.unlink(missing_ok=True)
 
 
 def ffmpeg_concat_segments(

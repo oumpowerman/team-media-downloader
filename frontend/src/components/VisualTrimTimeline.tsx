@@ -6,7 +6,6 @@ import {
   computeRulerTicks,
   extractYoutubeIdFromUrl,
   formatTimecode,
-  loadYouTubeIframeApi,
   parseTimeToSeconds,
   snapTimeToTargets,
   type YTPlayerInstance,
@@ -14,12 +13,14 @@ import {
 import { TimelinePreviewStage } from "./timeline/TimelinePreviewStage";
 import { TimelineTrack, type TimelineDragMode } from "./timeline/TimelineTrack";
 import { SegmentListPanel } from "./timeline/SegmentListPanel";
+import { useYoutubePreview } from "./timeline/useYoutubePreview";
 
 interface Props {
   lang: Lang;
   duration: number;
   thumbnail: string;
   previewUrl?: string | null;
+  previewIsHls?: boolean;
   youtubeId?: string | null;
   sourceUrl?: string;
   customFilename?: string;
@@ -54,6 +55,7 @@ export const VisualTrimTimeline: React.FC<Props> = ({
   duration,
   thumbnail,
   previewUrl,
+  previewIsHls,
   youtubeId,
   sourceUrl,
   customFilename,
@@ -158,62 +160,15 @@ export const VisualTrimTimeline: React.FC<Props> = ({
     return () => vp.removeEventListener("wheel", onWheel);
   }, []);
 
-  useEffect(() => {
-    if (!resolvedYoutubeId) return;
-    let cancelled = false;
-    setYtReady(false);
-    setYtError(false);
-
-    loadYouTubeIframeApi().then((YT) => {
-      if (cancelled || !ytContainerRef.current) return;
-      ytContainerRef.current.innerHTML = "";
-      const mountNode = document.createElement("div");
-      ytContainerRef.current.appendChild(mountNode);
-
-      const player = new YT.Player(mountNode, {
-        videoId: resolvedYoutubeId,
-        width: "100%",
-        height: "100%",
-        playerVars: {
-          controls: 0,
-          modestbranding: 1,
-          rel: 0,
-          playsinline: 1,
-          enablejsapi: 1,
-          origin: window.location.origin,
-        },
-        events: {
-          onReady: (e) => {
-            if (cancelled) return;
-            ytPlayerRef.current = e.target;
-            setYtReady(true);
-            const d = e.target.getDuration();
-            if (Number.isFinite(d) && d > 0) setActualDuration(d);
-          },
-          onStateChange: (e) => {
-            if (cancelled) return;
-            setIsPlaying(e.data === 1);
-          },
-          onError: () => {
-            if (cancelled) return;
-            setYtError(true);
-            setYtReady(false);
-          },
-        },
-      });
-      ytPlayerRef.current = player;
-    });
-
-    return () => {
-      cancelled = true;
-      try {
-        ytPlayerRef.current?.destroy();
-      } catch {
-        // ignore
-      }
-      ytPlayerRef.current = null;
-    };
-  }, [resolvedYoutubeId]);
+  useYoutubePreview({
+    resolvedYoutubeId,
+    ytContainerRef,
+    ytPlayerRef,
+    onReadyDuration: setActualDuration,
+    onSetYtReady: setYtReady,
+    onSetYtError: setYtError,
+    onSetPlaying: setIsPlaying,
+  });
 
   const parsedSegments = useMemo(
     () =>
@@ -732,6 +687,7 @@ export const VisualTrimTimeline: React.FC<Props> = ({
         ytContainerRef={ytContainerRef}
         videoRef={videoRef}
         previewUrl={previewUrl}
+        previewIsHls={previewIsHls}
         videoError={videoError}
         thumbnail={thumbnail}
         currentTime={currentTime}

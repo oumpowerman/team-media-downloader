@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import tempfile
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urljoin
 
 import httpx
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
@@ -200,18 +201,38 @@ async def proxy_image(
         raise HTTPException(status_code=502, detail="Could not load preview image")
 
 
+def _rewrite_m3u8_manifest(text: str, base_url: str, preview_id: str) -> str:
+    """Rewrite HLS playlist segment & sub-playlist URIs to stream cleanly through the backend proxy."""
+    def _wrap_uri(raw_ref: str) -> str:
+        abs_url = urljoin(base_url, raw_ref.strip())
+        return f"/api/media/preview/{preview_id}?sub={quote(abs_url, safe='')}"
+
+    rewritten: list[str] = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            rewritten.append(line)
+        elif stripped.startswith("#"):
+            rewritten.append(re.sub(r'URI="([^"]+)"', lambda m: f'URI="{_wrap_uri(m.group(1))}"', line))
+        else:
+            rewritten.append(_wrap_uri(stripped))
+    return "\n".join(rewritten)
+
+
 @app.get("/api/media/preview/{preview_id}")
 async def proxy_video_preview(
     preview_id: str,
     request: Request,
+    sub: str | None = Query(default=None, max_length=2048),
     _: dict[str, Any] = Depends(get_current_user),
 ):
-    """Stream video preview with HTTP Range (206 Partial Content) support for fast timeline scrubbing."""
+    """Stream video preview (progressive MP4 Range + HLS m3u8 proxy) for fast timeline scrubbing."""
     entry = get_preview_stream(preview_id)
     if not entry:
         raise HTTPException(status_code=404, detail="Preview session expired. Please inspect the URL again.")
 
-    stream_url = await asyncio.to_thread(validate_public_url, entry["url"])
+    target_url = sub if sub else entry["url"]
+    stream_url = await asyncio.to_thread(validate_public_url, target_url)
     req_headers: dict[str, str] = {
         "User-Agent": (
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -220,7 +241,7 @@ async def proxy_video_preview(
         **{k: str(v) for k, v in (entry.get("headers") or {}).items() if k.lower() != "host"},
     }
     range_header = request.headers.get("range")
-    if range_header:
+    if range_header and not sub:
         req_headers["Range"] = range_header
 
     client = _get_http_client()
@@ -235,6 +256,30 @@ async def proxy_video_preview(
         await upstream_resp.aclose()
         raise HTTPException(status_code=502, detail=f"Preview stream returned HTTP {status_code}")
 
+    raw_ct = upstream_resp.headers.get("content-type", "video/mp4").split(";")[0].strip().lower()
+    is_m3u8 = (
+        "mpegurl" in raw_ct
+        or stream_url.lower().split("?", 1)[0].endswith(".m3u8")
+    )
+    if is_m3u8:
+        try:
+            chunks: list[bytes] = []
+            total = 0
+            async for ch in upstream_resp.aiter_bytes():
+                total += len(ch)
+                if total > 2 * 1024 * 1024:
+                    raise HTTPException(status_code=502, detail="HLS playlist too large")
+                chunks.append(ch)
+            manifest_text = b"".join(chunks).decode("utf-8", errors="replace")
+        finally:
+            await upstream_resp.aclose()
+        rewritten = _rewrite_m3u8_manifest(manifest_text, str(upstream_resp.url), preview_id)
+        return Response(
+            content=rewritten,
+            media_type="application/vnd.apple.mpegurl",
+            headers={"Cache-Control": "no-store"},
+        )
+
     out_headers: dict[str, str] = {
         "Accept-Ranges": upstream_resp.headers.get("accept-ranges", "bytes"),
         "Cache-Control": "private, max-age=300",
@@ -244,7 +289,7 @@ async def proxy_video_preview(
         if val:
             out_headers[h.title()] = val
 
-    media_type = upstream_resp.headers.get("content-type", "video/mp4").split(";")[0].strip()
+    media_type = raw_ct or "video/mp4"
 
     async def _iter_chunks():
         try:

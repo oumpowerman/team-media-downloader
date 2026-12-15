@@ -17,6 +17,7 @@ from .ffmpeg_ops import (
     _write_credits_file,
     ffmpeg_concat_segments,
     ffmpeg_cut_segment,
+    ffmpeg_normalize_h264_in_place,
     grab_hd_snapshot,
     verify_media_file,
 )
@@ -104,21 +105,28 @@ def _create_zip_bundle(job_dir: Path, files: list[Path], base_name: str) -> Outp
 
 
 def _format_selector_for_id(format_id: str) -> tuple[str, bool]:
-    """Return (yt-dlp format string, is_audio_mp3)."""
+    """Return (yt-dlp format string, is_audio_mp3) prioritizing universal H.264 (avc1) up to 1080p."""
     if format_id == "audio_mp3":
         return "bestaudio/best", True
     if format_id.startswith("mp4_"):
         try:
             height = int(format_id.split("_", 1)[1])
             return (
+                f"bestvideo[height<={height}][vcodec^=avc][ext=mp4]+bestaudio[ext=m4a]/"
                 f"bestvideo[height<={height}][ext=mp4]+bestaudio[ext=m4a]/"
                 f"bestvideo[height<={height}]+bestaudio/"
+                f"best[height<={height}][vcodec^=avc]/"
                 f"best[height<={height}]/best",
                 False,
             )
         except ValueError:
             pass
-    return "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best", False
+    return (
+        "bestvideo[ext=mp4]+bestaudio[ext=m4a]/"
+        "bestvideo+bestaudio/"
+        "best[ext=mp4]/best",
+        False,
+    )
 
 
 def download_video_job(
@@ -365,15 +373,33 @@ def download_video_job(
         progress_cb(5.0, "Starting download...")
         _run_ytdlp_fallback(out_tmpl, None, 0, 1)
         produced_paths = _collect_new_files(job_dir, seen_names)
+        normalized_paths: list[Path] = []
         for p in produced_paths:
             qa_info = verify_media_file(p, expect_audio_only=is_mp3)
+            final_p = p
+            vcodec = (qa_info.get("vcodec") or "").lower()
+            w = qa_info.get("width") or 0
+            h = qa_info.get("height") or 0
+            is_hd_or_smaller = (max(w, h) <= 1920) if (w and h) else True
+            # Convert HEVC/AV1 <=1080p clips (e.g. TikTok HD) to H.264 so Windows/Mac native players never black-screen
+            if not is_mp3 and vcodec in ("hevc", "h265", "av1") and is_hd_or_smaller:
+                progress_cb(75.0, f"Converting {vcodec.upper()} -> universal H.264...")
+                qa_info = ffmpeg_normalize_h264_in_place(
+                    p,
+                    duration_s=qa_info.get("duration") or 1.0,
+                    progress_cb=progress_cb,
+                    cancel_check=cancel_check,
+                )
+                final_p = p.with_suffix(".mp4")
+            normalized_paths.append(final_p)
             clip_records.append(
                 {
-                    "filename": p.name,
+                    "filename": final_p.name,
                     "range_label": "Full Video" if not is_mp3 else "Full Audio",
                     "duration": qa_info["duration"],
                 }
             )
+        produced_paths = normalized_paths
 
     if not produced_paths:
         raise RuntimeError("Download finished but no output file was produced.")

@@ -45,6 +45,7 @@ export interface InspectResult {
   duration: number | null;
   thumbnail: string;
   preview_url?: string | null;
+  preview_is_hls?: boolean;
   youtube_id?: string | null;
   media_type: "video" | "images" | "mixed";
   formats: MediaFormat[];

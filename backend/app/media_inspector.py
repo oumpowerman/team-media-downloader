@@ -79,55 +79,84 @@ def get_preview_stream(preview_id: str) -> dict[str, Any] | None:
     return _PREVIEW_STORE.get(preview_id)
 
 
-def _pick_preview_stream(info: dict[str, Any]) -> tuple[str | None, dict[str, str]]:
-    """Select the best progressive stream for smooth HTML5 scrubbing (muxed MP4 first, then H.264 video-only fallback)."""
+def _pick_preview_stream_with_mode(info: dict[str, Any]) -> tuple[str | None, dict[str, str], bool]:
+    """
+    Select the best stream for HTML5 preview:
+    1. Progressive H.264 MP4 muxed stream (universal Windows/Mac browser playback)
+    2. Progressive non-HEVC muxed stream (then HEVC/other muxed as fallback)
+    3. H.264 MP4 video-only fallback
+    4. HLS (.m3u8) fallback for X/FB/IG/live VOD (played via hls.js)
+    Returns (url, headers, is_hls).
+    """
     raw_formats = info.get("formats") or []
-    muxed_candidates: list[tuple[int, int, str, dict[str, str]]] = []
+    muxed_candidates: list[tuple[int, int, int, str, dict[str, str]]] = []
     video_only_candidates: list[tuple[int, int, str, dict[str, str]]] = []
+    hls_candidates: list[tuple[int, str, dict[str, str]]] = []
 
     for fmt in raw_formats:
         stream_url = fmt.get("url")
         if not stream_url or not isinstance(stream_url, str):
             continue
         proto = (fmt.get("protocol") or "").lower()
-        if any(p in proto for p in ("m3u8", "dash", "rtmp", "f4m")):
-            continue
-        vcodec = fmt.get("vcodec") or ""
-        acodec = fmt.get("acodec") or ""
+        vcodec = (fmt.get("vcodec") or "").lower()
+        acodec = (fmt.get("acodec") or "").lower()
         if not vcodec or vcodec == "none":
-            continue
-        ext = (fmt.get("ext") or "").lower()
-        if ext not in ("mp4", "webm", "mov"):
             continue
         height = fmt.get("height") or 360
         if not isinstance(height, int):
             height = 360
-        is_mp4 = 1 if ext == "mp4" else 0
-        is_h264 = 1 if vcodec.startswith("avc1") or vcodec == "h264" else 0
         height_score = height if height <= 720 else max(100, 720 - (height - 720) // 4)
         headers = fmt.get("http_headers") or info.get("http_headers") or {}
 
+        if "m3u8" in proto or ".m3u8" in stream_url.lower():
+            hls_candidates.append((height_score, stream_url, dict(headers)))
+            continue
+        if any(p in proto for p in ("dash", "rtmp", "f4m")):
+            continue
+
+        ext = (fmt.get("ext") or "").lower()
+        if ext not in ("mp4", "webm", "mov"):
+            continue
+        is_mp4 = 1 if ext == "mp4" else 0
+        is_h264 = 1 if vcodec.startswith("avc1") or vcodec == "h264" else 0
+        # Penalize HEVC/AV1 muxed streams because Windows Chrome without HEVC pack fails playback
+        is_universal_codec = 1 if (is_h264 or vcodec.startswith(("vp8", "vp9"))) else 0
+
         if acodec and acodec != "none":
-            muxed_candidates.append((is_mp4, height_score, stream_url, headers))
+            muxed_candidates.append((is_h264, is_mp4, is_universal_codec * 1000 + height_score, stream_url, dict(headers)))
         elif ext == "mp4" and is_h264:
-            video_only_candidates.append((is_h264, height_score, stream_url, headers))
+            video_only_candidates.append((is_h264, height_score, stream_url, dict(headers)))
 
     if muxed_candidates:
-        muxed_candidates.sort(key=lambda c: (c[0], c[1]), reverse=True)
-        _, _, best_url, best_headers = muxed_candidates[0]
-        return best_url, dict(best_headers)
+        muxed_candidates.sort(key=lambda c: (c[0], c[1], c[2]), reverse=True)
+        _, _, _, best_url, best_headers = muxed_candidates[0]
+        return best_url, best_headers, False
 
     if video_only_candidates:
         video_only_candidates.sort(key=lambda c: (c[0], c[1]), reverse=True)
         _, _, best_url, best_headers = video_only_candidates[0]
-        return best_url, dict(best_headers)
+        return best_url, best_headers, False
 
     direct_url = info.get("url")
     direct_proto = (info.get("protocol") or "").lower()
-    if direct_url and isinstance(direct_url, str) and "m3u8" not in direct_proto and "dash" not in direct_proto:
-        return direct_url, dict(info.get("http_headers") or {})
+    if direct_url and isinstance(direct_url, str):
+        direct_headers = dict(info.get("http_headers") or {})
+        if "m3u8" in direct_proto or ".m3u8" in direct_url.lower():
+            return direct_url, direct_headers, True
+        if "dash" not in direct_proto:
+            return direct_url, direct_headers, False
 
-    return None, {}
+    if hls_candidates:
+        hls_candidates.sort(key=lambda c: c[0], reverse=True)
+        _, best_url, best_headers = hls_candidates[0]
+        return best_url, best_headers, True
+
+    return None, {}, False
+
+
+def _pick_preview_stream(info: dict[str, Any]) -> tuple[str | None, dict[str, str]]:
+    url, headers, _ = _pick_preview_stream_with_mode(info)
+    return url, headers
 
 
 def detect_platform(url: str) -> str:
@@ -448,7 +477,7 @@ def inspect_media(url: str) -> dict[str, Any]:
         _cache_info(url, info)
         formats = _build_video_formats(info)
         duration = info.get("duration")
-        preview_stream_url, preview_headers = _pick_preview_stream(info)
+        preview_stream_url, preview_headers, preview_is_hls = _pick_preview_stream_with_mode(info)
         preview_url: str | None = None
         if preview_stream_url:
             pid = register_preview_stream(preview_stream_url, preview_headers)
@@ -461,6 +490,7 @@ def inspect_media(url: str) -> dict[str, Any]:
             "duration": float(duration) if duration is not None else None,
             "thumbnail": info.get("thumbnail") or "",
             "preview_url": preview_url,
+            "preview_is_hls": preview_is_hls,
             "youtube_id": info.get("id") if platform == "youtube" else None,
             "media_type": "video",
             "formats": formats,

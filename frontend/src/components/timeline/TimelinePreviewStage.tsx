@@ -1,4 +1,5 @@
-import React from "react";
+import React, { useEffect } from "react";
+import Hls from "hls.js";
 import {
   Camera,
   ChevronLeft,
@@ -23,6 +24,7 @@ interface Props {
   ytContainerRef: React.RefObject<HTMLDivElement>;
   videoRef: React.RefObject<HTMLVideoElement>;
   previewUrl?: string | null;
+  previewIsHls?: boolean;
   videoError: boolean;
   thumbnail: string;
   currentTime: number;
@@ -60,6 +62,7 @@ export const TimelinePreviewStage: React.FC<Props> = ({
   ytContainerRef,
   videoRef,
   previewUrl,
+  previewIsHls,
   videoError,
   thumbnail,
   currentTime,
@@ -90,6 +93,47 @@ export const TimelinePreviewStage: React.FC<Props> = ({
   onMarkOut,
   onCommitDraft,
 }) => {
+  useEffect(() => {
+    const video = videoRef.current;
+    if (useYoutubePlayer || !previewUrl || videoError || !video) return;
+
+    if (!previewIsHls) {
+      if (video.getAttribute("src") !== previewUrl) {
+        video.src = previewUrl;
+      }
+      return;
+    }
+
+    if (video.canPlayType("application/vnd.apple.mpegurl")) {
+      video.src = previewUrl;
+      return;
+    }
+
+    if (!Hls.isSupported()) {
+      onVideoError();
+      return;
+    }
+
+    const hls = new Hls({
+      enableWorker: true,
+      xhrSetup: (xhr) => {
+        xhr.withCredentials = true;
+      },
+    });
+    hls.loadSource(previewUrl);
+    hls.attachMedia(video);
+    hls.on(Hls.Events.ERROR, (_evt, data) => {
+      if (data.fatal) {
+        hls.destroy();
+        onVideoError();
+      }
+    });
+
+    return () => {
+      hls.destroy();
+    };
+  }, [useYoutubePlayer, previewUrl, previewIsHls, videoError, videoRef, onVideoError]);
+
   return (
     <>
       {/* 1. Video Preview Stage */}
@@ -101,7 +145,6 @@ export const TimelinePreviewStage: React.FC<Props> = ({
         ) : previewUrl && !videoError ? (
           <video
             ref={videoRef}
-            src={previewUrl}
             poster={thumbnail ? proxyImageUrl(thumbnail) : undefined}
             preload="metadata"
             playsInline
