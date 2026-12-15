@@ -1,0 +1,27 @@
+services:
+  app:
+    build: .
+    container_name: team-media-downloader
+    restart: unless-stopped
+    ports:
+      - "${PORT:-8000}:8000"
+    env_file:
+      - .env
+    environment:
+      - TEMP_DIR=/app/data/temp
+      - DB_PATH=/app/data/app.db
+    volumes:
+      - ./data:/app/data
+      # Uncomment if you use a cookies.txt file:
+      # - ./cookies.txt:/app/cookies.txt:ro
+
+  # Optional: Free HTTPS access from outside without opening router ports!
+  # Run with: docker compose --profile tunnel up -d
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: team-media-downloader-tunnel
+    restart: unless-stopped
+    profiles: ["tunnel"]
+    command: tunnel --no-autoupdate run --token ${CLOUDFLARE_TUNNEL_TOKEN}
+    depends_on:
+      - app

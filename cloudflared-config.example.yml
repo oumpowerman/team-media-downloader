@@ -1,0 +1,11 @@
+# Example Cloudflare Tunnel config (for named tunnel on Windows or Linux)
+# Or use a Quick Tunnel for instant testing:
+#   cloudflared tunnel --url http://127.0.0.1:8000
+
+tunnel: YOUR_TUNNEL_ID
+credentials-file: /path/to/YOUR_TUNNEL_ID.json
+
+ingress:
+  - hostname: dl.yourdomain.com
+    service: http://127.0.0.1:8000
+  - service: http_status:404
