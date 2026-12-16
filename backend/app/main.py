@@ -114,6 +114,11 @@ def health() -> dict[str, Any]:
     return {"ok": True, "app": settings.APP_NAME}
 
 
+@app.get("/api/app/version-status")
+async def app_version_status(_: dict[str, Any] = Depends(get_current_user)) -> dict[str, Any]:
+    return await asyncio.to_thread(check_app_update, False, 4.0)
+
+
 @app.get("/api/status/capacity")
 def status_capacity(_: dict[str, Any] = Depends(get_current_user)) -> dict[str, Any]:
     return job_manager.get_capacity_status()

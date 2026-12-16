@@ -12,13 +12,14 @@ import {
 } from "lucide-react";
 import { api } from "./api";
 import { AmbientPastelBackground } from "./components/AmbientPastelBackground";
+import { AppUpdateModals, type UpdateModalKind } from "./components/AppUpdateModals";
 import { CapacityBar } from "./components/CapacityBar";
 import { DownloaderView } from "./components/DownloaderView";
 import { LoginView } from "./components/LoginView";
 import { QueuePanel } from "./components/QueuePanel";
 import type { MascotReaction } from "./components/mascot/AvatarMascotWalker";
 import { translations, type Lang } from "./i18n";
-import type { CapacityStatus, DownloadJob, User } from "./types";
+import type { AppUpdateInfo, CapacityStatus, DownloadJob, User } from "./types";
 
 const HistoryView = lazy(() =>
   import("./components/HistoryView").then((m) => ({ default: m.HistoryView }))
@@ -51,6 +52,8 @@ export default function App() {
   const [prefillUrl, setPrefillUrl] = useState<string>("");
   const [toast, setToast] = useState<{ msg: string; err: boolean } | null>(null);
   const [mascotReaction, setMascotReaction] = useState<MascotReaction | null>(null);
+  const [appUpdateInfo, setAppUpdateInfo] = useState<AppUpdateInfo | null>(null);
+  const [updateModal, setUpdateModal] = useState<UpdateModalKind>(null);
   const prevJobStatusesRef = useRef<Record<string, string>>({});
 
   const t = translations[lang];
@@ -130,6 +133,28 @@ export default function App() {
     const interval = setInterval(refreshQueueAndCapacity, hasActiveJobs ? 1500 : 8000);
     return () => clearInterval(interval);
   }, [user, hasActiveJobs, refreshQueueAndCapacity]);
+
+  useEffect(() => {
+    if (!user) return;
+    let active = true;
+    api
+      .appVersionStatus()
+      .then((info) => {
+        if (!active) return;
+        setAppUpdateInfo(info);
+        const dismissedVer = localStorage.getItem("tmd_dismissed_update_version");
+        const lastSeenVer = localStorage.getItem("tmd_last_seen_version");
+        if (info.update_available && info.download_url && dismissedVer !== info.latest_version) {
+          setUpdateModal("update_available");
+        } else if (lastSeenVer !== info.current_version) {
+          setUpdateModal("whats_new");
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [user]);
 
   const handleLogout = async () => {
     await api.logout().catch(() => {});
@@ -362,6 +387,23 @@ export default function App() {
           </motion.div>
         )}
       </AnimatePresence>
+
+      <AppUpdateModals
+        lang={lang}
+        modalKind={updateModal}
+        info={appUpdateInfo}
+        onCloseWhatsNew={() => {
+          if (appUpdateInfo) {
+            localStorage.setItem("tmd_last_seen_version", appUpdateInfo.current_version);
+          }
+          setUpdateModal(null);
+        }}
+        onRemindLater={() => setUpdateModal(null)}
+        onSkipVersion={(ver) => {
+          localStorage.setItem("tmd_dismissed_update_version", ver);
+          setUpdateModal(null);
+        }}
+      />
 
       {/* 3D Chibi Avatar Mascot patrolling the bottom edge of the viewport (lazy-loaded) */}
       <Suspense fallback={null}>

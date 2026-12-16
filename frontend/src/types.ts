@@ -172,6 +172,7 @@ export interface AppUpdateInfo {
   current_version: string;
   latest_version: string;
   update_available: boolean;
+  local_changelog?: string;
   release_notes: string;
   release_url: string;
   download_url: string;

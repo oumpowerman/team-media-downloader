@@ -34,7 +34,7 @@ if (-not $Notes) {
 }
 
 Write-Host "`n[1/5] Updating VERSION -> $Version..." -ForegroundColor Yellow
-Set-Content -Path $versionFile -Value "$Version`n" -NoNewline -Encoding UTF8
+[System.IO.File]::WriteAllText($versionFile, "$Version`n", (New-Object System.Text.UTF8Encoding($false)))
 
 Write-Host "[2/5] Building frontend (npm run build)..." -ForegroundColor Yellow
 Set-Location (Join-Path $projectDir "frontend")

@@ -45,6 +45,7 @@ export const api = {
       body: JSON.stringify({ username, password }),
     }),
   logout: () => apiFetch<{ ok: boolean }>("/api/auth/logout", { method: "POST" }),
+  appVersionStatus: () => apiFetch<AppUpdateInfo>("/api/app/version-status"),
 
   // Media & Jobs
   inspect: (url: string) =>

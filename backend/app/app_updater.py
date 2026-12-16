@@ -40,10 +40,32 @@ def read_local_version(project_dir: Path | None = None) -> str:
     root = project_dir or _project_root()
     v_file = root / "VERSION"
     if v_file.is_file():
-        raw = v_file.read_text(encoding="utf-8", errors="ignore").strip()
+        raw = v_file.read_text(encoding="utf-8-sig", errors="ignore").strip()
         if raw:
-            return raw.lstrip("vV")
+            return raw.lstrip("\ufeffvV")
     return "1.0.0"
+
+
+def read_local_changelog(version_str: str, project_dir: Path | None = None) -> str:
+    root = project_dir or _project_root()
+    cl_file = root / "CHANGELOG.md"
+    if not cl_file.is_file():
+        return ""
+    target = version_str.lstrip("\ufeffvV")
+    capture = False
+    lines: list[str] = []
+    for line in cl_file.read_text(encoding="utf-8-sig", errors="ignore").splitlines():
+        s = line.strip()
+        if s.startswith("## "):
+            header_ver = s[3:].strip().lstrip("vV").split(" ", 1)[0]
+            if header_ver == target:
+                capture = True
+                continue
+            if capture:
+                break
+        elif capture and s:
+            lines.append(s)
+    return "\n".join(lines)[:1200]
 
 
 def _read_env_var(root: Path, key: str) -> str:
@@ -115,6 +137,7 @@ def check_app_update(force: bool = False, timeout_s: float = 5.0) -> dict[str, A
         "current_version": current,
         "latest_version": current,
         "update_available": False,
+        "local_changelog": read_local_changelog(current, root),
         "release_notes": "",
         "release_url": f"https://github.com/{repo}/releases" if repo else "",
         "download_url": "",

@@ -12,6 +12,7 @@ try {
     # Copy top-level safe files (never .env, cookies.txt, or personal data)
     $topFiles = @(
         "VERSION",
+        "CHANGELOG.md",
         "update_source.json",
         ".env.example",
         ".gitignore",

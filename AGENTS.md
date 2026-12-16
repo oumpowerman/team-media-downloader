@@ -17,8 +17,8 @@ Whenever code, UI, or dependencies are updated for release in `media-downloader`
 1. **Verify Frontend & Backend:**
    - Run `npm --prefix frontend run build` (`tsc -b && vite build`) with zero errors.
    - Verify line counts (`< 800` lines per source file) and run relevant backend sanity/API checks.
-2. **Bump Version (`VERSION`):**
-   - Increment SemVer in `VERSION` (e.g., `1.0.1` for fixes/enhancements, `1.1.0` for major features).
+2. **Bump Version (`VERSION`) & Notes (`CHANGELOG.md`):**
+   - Increment SemVer in `VERSION` (e.g., `1.0.1` for fixes/enhancements, `1.1.0` for major features) and prepend concise release notes under `## v<VERSION>` in `CHANGELOG.md` so the in-app What's New modal stays accurate.
 3. **Rebuild Share Archive (`scripts/pack_share.ps1`):**
    - Run `powershell -NoProfile -ExecutionPolicy Bypass -File "scripts\pack_share.ps1"` to regenerate `..\TeamMediaDownloader_Share.zip` with the latest `VERSION`, `update_source.json`, `backend/`, and `frontend/dist/`.
 4. **Commit & Push to GitHub (`main`):**
