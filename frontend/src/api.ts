@@ -53,6 +53,17 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ url }),
     }),
+  inspectDirect: (payload: {
+    url: string;
+    title: string;
+    uploader?: string;
+    thumbnail?: string;
+    platform?: string;
+  }) =>
+    apiFetch<InspectResult>("/api/media/inspect-direct", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
   createJob: (payload: {
     url: string;
     title: string;

@@ -14,6 +14,7 @@ from urllib.parse import urlparse
 import yt_dlp
 
 from .config import settings
+from .stream_probe import probe_stream_meta
 
 # Short-lived in-memory registry for video preview streams (preview_id -> stream metadata)
 _PREVIEW_STORE: dict[str, dict[str, Any]] = {}
@@ -83,13 +84,14 @@ def _pick_preview_stream_with_mode(info: dict[str, Any]) -> tuple[str | None, di
     """
     Select the best stream for HTML5 preview:
     1. Progressive H.264 MP4 muxed stream (universal Windows/Mac browser playback)
-    2. Progressive non-HEVC muxed stream (then HEVC/other muxed as fallback)
-    3. H.264 MP4 video-only fallback
+    2. Progressive non-HEVC muxed stream, then unknown-codec progressive MP4 (e.g. Instagram format 1/2/3)
+    3. Video-only MP4/WebM fallback (H.264 or VP9)
     4. HLS (.m3u8) fallback for X/FB/IG/live VOD (played via hls.js)
     Returns (url, headers, is_hls).
     """
     raw_formats = info.get("formats") or []
     muxed_candidates: list[tuple[int, int, int, str, dict[str, str]]] = []
+    progressive_unknown_candidates: list[tuple[int, int, str, dict[str, str]]] = []
     video_only_candidates: list[tuple[int, int, str, dict[str, str]]] = []
     hls_candidates: list[tuple[int, str, dict[str, str]]] = []
 
@@ -100,8 +102,6 @@ def _pick_preview_stream_with_mode(info: dict[str, Any]) -> tuple[str | None, di
         proto = (fmt.get("protocol") or "").lower()
         vcodec = (fmt.get("vcodec") or "").lower()
         acodec = (fmt.get("acodec") or "").lower()
-        if not vcodec or vcodec == "none":
-            continue
         height = fmt.get("height") or 360
         if not isinstance(height, int):
             height = 360
@@ -109,7 +109,8 @@ def _pick_preview_stream_with_mode(info: dict[str, Any]) -> tuple[str | None, di
         headers = fmt.get("http_headers") or info.get("http_headers") or {}
 
         if "m3u8" in proto or ".m3u8" in stream_url.lower():
-            hls_candidates.append((height_score, stream_url, dict(headers)))
+            if vcodec != "none":
+                hls_candidates.append((height_score, stream_url, dict(headers)))
             continue
         if any(p in proto for p in ("dash", "rtmp", "f4m")):
             continue
@@ -117,19 +118,34 @@ def _pick_preview_stream_with_mode(info: dict[str, Any]) -> tuple[str | None, di
         ext = (fmt.get("ext") or "").lower()
         if ext not in ("mp4", "webm", "mov"):
             continue
+
+        # Instagram progressive formats often omit vcodec & acodec (both None/empty) even though they are muxed H.264 MP4!
+        if not vcodec and not acodec:
+            if ext == "mp4":
+                progressive_unknown_candidates.append((1, height_score, stream_url, dict(headers)))
+            continue
+
+        if not vcodec or vcodec == "none":
+            continue
         is_mp4 = 1 if ext == "mp4" else 0
         is_h264 = 1 if vcodec.startswith("avc1") or vcodec == "h264" else 0
+        is_vp = 1 if vcodec.startswith(("vp8", "vp9", "vp09")) else 0
         # Penalize HEVC/AV1 muxed streams because Windows Chrome without HEVC pack fails playback
-        is_universal_codec = 1 if (is_h264 or vcodec.startswith(("vp8", "vp9"))) else 0
+        is_universal_codec = 1 if (is_h264 or is_vp) else 0
 
         if acodec and acodec != "none":
             muxed_candidates.append((is_h264, is_mp4, is_universal_codec * 1000 + height_score, stream_url, dict(headers)))
-        elif ext == "mp4" and is_h264:
+        elif is_h264 or (is_vp and ext in ("mp4", "webm")):
             video_only_candidates.append((is_h264, height_score, stream_url, dict(headers)))
 
     if muxed_candidates:
         muxed_candidates.sort(key=lambda c: (c[0], c[1], c[2]), reverse=True)
         _, _, _, best_url, best_headers = muxed_candidates[0]
+        return best_url, best_headers, False
+
+    if progressive_unknown_candidates:
+        progressive_unknown_candidates.sort(key=lambda c: (c[0], c[1]), reverse=True)
+        _, _, best_url, best_headers = progressive_unknown_candidates[0]
         return best_url, best_headers, False
 
     if video_only_candidates:
@@ -442,9 +458,13 @@ def inspect_media(url: str) -> dict[str, Any]:
                         elif len(entries) > 1:
                             items = []
                             for idx, ent in enumerate(entries, start=1):
-                                media_url = ent.get("url") or ent.get("webpage_url") or ""
+                                ent_stream_url, ent_headers, _ = _pick_preview_stream_with_mode(ent)
+                                media_url = ent.get("url") or ent_stream_url or ent.get("webpage_url") or ""
                                 ext = (ent.get("ext") or "mp4").lower()
                                 is_img = ext in ("jpg", "jpeg", "png", "webp", "gif")
+                                if not is_img and media_url:
+                                    ent.setdefault("platform", platform)
+                                    _cache_info(media_url, ent)
                                 items.append(
                                     {
                                         "index": idx,
@@ -474,10 +494,24 @@ def inspect_media(url: str) -> dict[str, Any]:
             yt_error = str(exc)
 
     if info:
-        _cache_info(url, info)
         formats = _build_video_formats(info)
         duration = info.get("duration")
         preview_stream_url, preview_headers, preview_is_hls = _pick_preview_stream_with_mode(info)
+        if duration is None or (isinstance(duration, (int, float)) and float(duration) <= 0):
+            probe_url = preview_stream_url if (preview_stream_url and not preview_is_hls) else None
+            probe_hdrs = preview_headers
+            if not probe_url:
+                fallback_inputs = _select_inputs_from_cached_info(info, "best[ext=mp4]/bestvideo/best")
+                if fallback_inputs:
+                    probe_url, probe_hdrs = fallback_inputs[0]
+            if probe_url:
+                probed = probe_stream_meta(probe_url, probe_hdrs)
+                if probed and probed.get("duration"):
+                    duration = probed["duration"]
+                    info["duration"] = duration
+        info.setdefault("platform", platform)
+        _cache_info(url, info)
+
         preview_url: str | None = None
         if preview_stream_url:
             pid = register_preview_stream(preview_stream_url, preview_headers)
@@ -495,7 +529,7 @@ def inspect_media(url: str) -> dict[str, Any]:
             "media_type": "video",
             "formats": formats,
             "items": [],
-            "supports_trim": bool(duration and float(duration) > 5),
+            "supports_trim": bool(duration and float(duration) >= 1.5),
         }
 
     gallery_items = _extract_with_gallery_dl(url)
@@ -504,6 +538,14 @@ def inspect_media(url: str) -> dict[str, Any]:
         title = (first.get("title") or "").strip() or f"{platform.capitalize()} Media"
         if len(title) > 120:
             title = title[:120] + "..."
+        if len(gallery_items) == 1 and first.get("type") == "video":
+            return inspect_direct_video(
+                media_url=first["url"],
+                title=title,
+                uploader=first.get("uploader") or "",
+                thumbnail=first.get("thumbnail") or "",
+                platform=platform,
+            )
         return {
             "url": url,
             "platform": platform,
@@ -529,6 +571,74 @@ def inspect_media(url: str) -> dict[str, Any]:
         }
 
     raise RuntimeError(yt_error or "Could not extract media from this URL. Make sure the post is public.")
+
+
+def inspect_direct_video(
+    media_url: str,
+    title: str = "",
+    uploader: str = "",
+    thumbnail: str = "",
+    platform: str | None = None,
+) -> dict[str, Any]:
+    """Promote a direct video URL (single gallery-dl video or Carousel clip) into full Video Trim mode."""
+    resolved_platform = platform or detect_platform(media_url)
+    cached = _get_cached_info(media_url)
+    if cached and cached.get("formats"):
+        info = cached
+        formats = _build_video_formats(info)
+        duration = info.get("duration")
+        preview_stream_url, preview_headers, preview_is_hls = _pick_preview_stream_with_mode(info)
+    else:
+        default_hdrs = _base_ytdlp_opts()["http_headers"]
+        probed = probe_stream_meta(media_url, default_hdrs)
+        duration = probed["duration"] if probed else None
+        is_hls = ".m3u8" in media_url.lower().split("?", 1)[0]
+        preview_stream_url = media_url
+        preview_headers = dict(default_hdrs)
+        preview_is_hls = is_hls
+        info = {
+            "url": media_url,
+            "platform": resolved_platform,
+            "title": title or "Clip",
+            "uploader": uploader,
+            "thumbnail": thumbnail,
+            "duration": duration,
+            "http_headers": dict(default_hdrs),
+        }
+        _cache_info(media_url, info)
+        formats = [
+            {"id": "best_mp4", "label": "Best Quality (MP4)", "height": None, "ext": "mp4", "type": "video", "fps": None, "filesize": 0},
+            {"id": "audio_mp3", "label": "Audio Only (MP3)", "height": None, "ext": "mp3", "type": "audio", "fps": None, "filesize": 0},
+        ]
+
+    if duration is None or (isinstance(duration, (int, float)) and float(duration) <= 0):
+        probe_candidate = preview_stream_url if (preview_stream_url and not preview_is_hls) else media_url
+        probed = probe_stream_meta(probe_candidate, preview_headers or _base_ytdlp_opts()["http_headers"])
+        if probed and probed.get("duration"):
+            duration = probed["duration"]
+            info["duration"] = duration
+            _cache_info(media_url, info)
+
+    preview_url: str | None = None
+    if preview_stream_url:
+        pid = register_preview_stream(preview_stream_url, preview_headers)
+        preview_url = f"/api/media/preview/{pid}"
+
+    return {
+        "url": media_url,
+        "platform": resolved_platform,
+        "title": title or info.get("title") or info.get("fulltitle") or "Video Clip",
+        "uploader": uploader or info.get("uploader") or "",
+        "duration": float(duration) if duration is not None else None,
+        "thumbnail": thumbnail or info.get("thumbnail") or "",
+        "preview_url": preview_url,
+        "preview_is_hls": preview_is_hls,
+        "youtube_id": None,
+        "media_type": "video",
+        "formats": formats,
+        "items": [],
+        "supports_trim": bool(duration and float(duration) >= 1.5),
+    }
 
 
 def _select_inputs_from_cached_info(info: dict[str, Any], fmt_selector: str) -> list[tuple[str, dict[str, str]]]:
@@ -650,5 +760,5 @@ def _extract_stream_sources(url: str, fmt_selector: str) -> dict[str, Any]:
         "uploader_id": info.get("uploader_id") or "",
         "upload_date": upload_date,
         "duration": float(info["duration"]) if info.get("duration") is not None else None,
-        "platform": detect_platform(url),
+        "platform": info.get("platform") or detect_platform(url),
     }

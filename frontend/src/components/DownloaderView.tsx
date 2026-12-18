@@ -4,7 +4,7 @@ import {
   AlertCircle,
   AlertTriangle,
   Archive,
-  CheckSquare,
+  ArrowLeft,
   ChevronDown,
   Download,
   FileEdit,
@@ -14,11 +14,11 @@ import {
   Loader2,
   Music,
   Scissors,
-  Square,
 } from "lucide-react";
 import { api, formatBytes, formatDuration, proxyImageUrl } from "../api";
 import { translations, type Lang } from "../i18n";
-import type { DownloadJob, InspectResult, SegmentRange } from "../types";
+import type { DownloadJob, InspectResult, MediaItem, SegmentRange } from "../types";
+import { CarouselItemsGrid } from "./CarouselItemsGrid";
 import { UrlInputCard } from "./UrlInputCard";
 
 const VisualTrimTimeline = lazy(() =>
@@ -69,6 +69,8 @@ export const DownloaderView: React.FC<Props> = ({
   const [inspectSeq, setInspectSeq] = useState(0);
   const [inspectError, setInspectError] = useState("");
   const [media, setMedia] = useState<InspectResult | null>(null);
+  const [carouselBackup, setCarouselBackup] = useState<InspectResult | null>(null);
+  const [trimmingItemIndex, setTrimmingItemIndex] = useState<number | null>(null);
   const [customFilename, setCustomFilename] = useState("");
   const [filenameSpotlight, setFilenameSpotlight] = useState(false);
 
@@ -95,6 +97,7 @@ export const DownloaderView: React.FC<Props> = ({
     setInspecting(true);
     try {
       const data = await api.inspect(extracted);
+      setCarouselBackup(null);
       setMedia(data);
       setCustomFilename(data.title || "");
       setInspectSeq((n) => n + 1);
@@ -127,6 +130,7 @@ export const DownloaderView: React.FC<Props> = ({
       }
     } catch (err) {
       setMedia(null);
+      setCarouselBackup(null);
       lastAutoUrlRef.current = "";
       setInspectError(err instanceof Error ? err.message : "Failed to inspect URL");
     } finally {
@@ -178,6 +182,50 @@ export const DownloaderView: React.FC<Props> = ({
   const handleInspect = async (e?: React.FormEvent) => {
     e?.preventDefault();
     await runInspect(url, false);
+  };
+
+  const handleTrimCarouselVideo = async (item: MediaItem) => {
+    if (!media || trimmingItemIndex !== null) return;
+    setTrimmingItemIndex(item.index);
+    setSubmitError("");
+    try {
+      const clipTitle = `${media.title || "Clip"} #${item.index}`;
+      const promoted = await api.inspectDirect({
+        url: item.url,
+        title: clipTitle,
+        uploader: media.uploader || "",
+        thumbnail: item.thumbnail || media.thumbnail || "",
+        platform: media.platform,
+      });
+      setCarouselBackup(media);
+      setMedia(promoted);
+      setCustomFilename(promoted.title || clipTitle);
+      setSelectedFormatId(promoted.formats[0]?.id || "best_mp4");
+      setSegmentMode("separate");
+      const defaultEnd =
+        promoted.duration && promoted.duration < 60
+          ? formatDuration(promoted.duration)
+          : "01:00";
+      setSegments([{ start: "00:00", end: defaultEnd }]);
+      setEnableTrim(Boolean(promoted.supports_trim));
+      setInspectSeq((n) => n + 1);
+    } catch (err) {
+      setSubmitError(
+        err instanceof Error ? err.message : "Could not open this clip for trimming"
+      );
+    } finally {
+      setTrimmingItemIndex(null);
+    }
+  };
+
+  const handleBackToCarousel = () => {
+    if (!carouselBackup) return;
+    setMedia(carouselBackup);
+    setCustomFilename(carouselBackup.title || "");
+    setCarouselBackup(null);
+    setEnableTrim(false);
+    setSubmitError("");
+    setInspectSeq((n) => n + 1);
   };
 
   const toggleImageIndex = (index: number) => {
@@ -278,6 +326,23 @@ export const DownloaderView: React.FC<Props> = ({
             transition={{ duration: 0.28, ease: [0.22, 1, 0.36, 1] }}
             className="glass-card rim-light-card rim-light-once p-5 space-y-5"
           >
+          {carouselBackup && (
+            <div className="flex items-center justify-between gap-2 pb-1 border-b border-[var(--line-soft)]">
+              <button
+                type="button"
+                onClick={handleBackToCarousel}
+                className="glass-btn !py-1.5 !px-3 text-xs font-extrabold"
+              >
+                <ArrowLeft className="w-3.5 h-3.5 text-[#3b66f5]" />
+                {lang === "th"
+                  ? "← กลับไปหน้ารวมโพสต์ (เลือกไฟล์อื่น)"
+                  : "Back to Carousel items"}
+              </button>
+              <span className="text-[11px] font-bold text-[var(--ink-2)]">
+                {lang === "th" ? "กำลังตัดเฉพาะคลิปที่เลือกจากโพสต์" : "Trimming selected carousel clip"}
+              </span>
+            </div>
+          )}
           <div className="flex flex-col sm:flex-row gap-4">
             {media.thumbnail && (
               <div className="w-full sm:w-56 aspect-video rounded-2xl overflow-hidden bg-slate-900 shrink-0 relative border border-[var(--glass-border)] shadow-md">
@@ -572,64 +637,16 @@ export const DownloaderView: React.FC<Props> = ({
 
           {/* IMAGES / CAROUSEL MODE */}
           {media.media_type !== "video" && media.items.length > 0 && (
-            <div className="space-y-3">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-sm font-extrabold tabular-nums">
-                  {t.selectedCount}: {selectedIndexes.size} / {media.items.length}
-                </span>
-                <div className="flex gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setSelectedIndexes(new Set(media.items.map((i) => i.index)))}
-                    className="glass-btn !py-1.5 !px-3 !text-xs"
-                  >
-                    {t.selectAll}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setSelectedIndexes(new Set())}
-                    className="glass-btn !py-1.5 !px-3 !text-xs"
-                  >
-                    {t.deselectAll}
-                  </button>
-                </div>
-              </div>
-
-              <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3">
-                {media.items.map((item) => {
-                  const checked = selectedIndexes.has(item.index);
-                  return (
-                    <button
-                      key={item.index}
-                      type="button"
-                      onClick={() => toggleImageIndex(item.index)}
-                      className={`group relative aspect-square rounded-2xl overflow-hidden border-2 transition ${
-                        checked
-                          ? "border-[#3b66f5] ring-2 ring-[#3b66f5]/30 shadow-md"
-                          : "border-[var(--line-soft)] opacity-65 hover:opacity-100"
-                      }`}
-                    >
-                      <img
-                        src={proxyImageUrl(item.thumbnail || item.url)}
-                        alt={`Item ${item.index}`}
-                        className="w-full h-full object-cover"
-                        loading="lazy"
-                      />
-                      <span className="absolute top-2 left-2 p-1 rounded-lg bg-black/60 backdrop-blur-sm text-white">
-                        {checked ? (
-                          <CheckSquare className="w-4 h-4 text-sky-300" />
-                        ) : (
-                          <Square className="w-4 h-4" />
-                        )}
-                      </span>
-                      <span className="absolute bottom-2 right-2 px-2 py-0.5 rounded-full bg-black/70 text-white text-[10px] font-bold uppercase tabular-nums">
-                        #{item.index} · {item.ext}
-                      </span>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
+            <CarouselItemsGrid
+              lang={lang}
+              items={media.items}
+              selectedIndexes={selectedIndexes}
+              trimmingItemIndex={trimmingItemIndex}
+              onToggleIndex={toggleImageIndex}
+              onSelectAll={() => setSelectedIndexes(new Set(media.items.map((i) => i.index)))}
+              onDeselectAll={() => setSelectedIndexes(new Set())}
+              onTrimVideoItem={handleTrimCarouselVideo}
+            />
           )}
 
           {submitError && (

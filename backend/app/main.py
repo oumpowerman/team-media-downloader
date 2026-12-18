@@ -26,6 +26,7 @@ from .media_engine import (
     format_timestamp_tag,
     get_preview_stream,
     grab_hd_snapshot,
+    inspect_direct_video,
     inspect_media,
     parse_timestamp,
     sanitize_filename,
@@ -71,6 +72,14 @@ app.include_router(auth_router)
 
 class InspectRequest(BaseModel):
     url: str = Field(..., min_length=4, max_length=2048)
+
+
+class InspectDirectRequest(BaseModel):
+    url: str = Field(..., min_length=4, max_length=2048)
+    title: str = Field(default="", max_length=300)
+    uploader: str = Field(default="", max_length=200)
+    thumbnail: str = Field(default="", max_length=2048)
+    platform: str = Field(default="", max_length=40)
 
 
 class SegmentInput(BaseModel):
@@ -142,6 +151,27 @@ async def api_inspect_media(
         msg = str(exc)
         job_manager.record_platform_error(platform, msg)
         raise HTTPException(status_code=422, detail=msg)
+
+
+@app.post("/api/media/inspect-direct")
+async def api_inspect_direct_video(
+    body: InspectDirectRequest,
+    user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Promote a single video item from a multi-item Carousel post into full Video Trim mode."""
+    rate_limiter.check(f"inspect:{user['id']}", limit=settings.INSPECT_RATE_LIMIT_PER_MIN, window_seconds=60)
+    safe_url = await asyncio.to_thread(validate_public_url, body.url)
+    try:
+        return await asyncio.to_thread(
+            inspect_direct_video,
+            safe_url,
+            body.title,
+            body.uploader,
+            body.thumbnail,
+            body.platform.strip() or None,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
 
 
 @app.post("/api/media/snapshot")
